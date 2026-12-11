@@ -268,3 +268,9 @@ Do these once in the Firebase console (project rkwf-c4ea0), then deploy:
 
 ## UPDATE: the clubs have their own separate website
 The two-project switching is gone from this federation site. Clubs use **RKWF-clubs-site** (its own folder, own Firebase project rkwf-clubs, no keys or codes shared with this database). A club makes a push file; here, **Club pushes → Import a push file** brings it in, then **Import all from this club**. The federation site itself uses only rkwf-c4ea0 and `firestore.rules` v3.
+
+## Deploying on Render and Netlify
+Put the files at the TOP of the GitHub repository (index.html and package.json must not be inside a sub-folder).
+- **Render (Web Service):** Build command `yarn` , Start command `yarn start`. Leave Root Directory empty.
+- **Netlify:** no build command, publish directory `.` (already set in netlify.toml).
+- **Firebase:** Authentication > Settings > Authorized domains: add your `.onrender.com` and `.netlify.app` addresses.

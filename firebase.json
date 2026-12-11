@@ -12,7 +12,9 @@
         "storage.rules",
         "README-DEPLOY.md",
         "netlify.toml",
-        "_headers"
+        "_headers",
+        "server.js",
+        "package.json"
       ],
       "headers": [
         {
@@ -107,7 +109,9 @@
         "storage.rules",
         "README-DEPLOY.md",
         "netlify.toml",
-        "_headers"
+        "_headers",
+        "server.js",
+        "package.json"
       ],
       "headers": [
         {
