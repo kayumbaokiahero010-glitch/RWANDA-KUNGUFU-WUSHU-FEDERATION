@@ -1,0 +1,59 @@
+rules_version = '2';
+// Rwanda Kungfu Wushu Federation: Cloud Storage rules.
+// Paste in Firebase console > Storage > Rules > Publish.
+//   site/...   website pictures, the home video and public documents: anyone may read, only the office may upload.
+//   clubs/...  club papers and licence files: only signed-in officials read; the office and club leaders upload.
+service firebase.storage {
+  match /b/{bucket}/o {
+    function signedIn() { return request.auth != null; }
+    function uref() { return /databases/(default)/documents/users/$(request.auth.uid); }
+    function active() { return signedIn() && firestore.exists(uref()) && firestore.get(uref()).data.status == 'active'; }
+    function role() { return firestore.get(uref()).data.role; }
+    function isStaff() { return active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'treasurer', 'it_officer', 'comms', 'technical_director', 'ntc', 'assistant_ntc']; }
+    function isOfficial() { return active() && (!(role() in ['athlete', 'parent', 'pending']) || cpOk()); }
+    function cpUid() { return /databases/(default)/documents/clubProfiles/$(request.auth.uid); }
+    function cpOk() { return active() && firestore.exists(cpUid()) && firestore.get(cpUid()).data.status == 'active' && firestore.get(cpUid()).data.role in ['coach', 'club_manager', 'club_vice', 'club_secretary', 'club_treasurer', 'club_assistant', 'club_media', 'club_equipment', 'club_medical', 'club_discipline']; }
+    function isClub() { return active() && (role() in ['coach', 'club_manager', 'club_vice', 'club_secretary', 'club_treasurer', 'club_assistant', 'club_media', 'club_equipment', 'club_medical', 'club_discipline'] || cpOk()); }
+    // a club works only inside its own folder clubs/{clubId}/
+    function myClubId() { return cpOk() ? firestore.get(cpUid()).data.get('clubId', '') : firestore.get(uref()).data.get('clubId', ''); }
+
+    // allowed kinds of file: pictures, video, PDF, Office documents, text, zip. Nothing that can run.
+    function okType() { return request.resource.contentType.matches('image/.*') || request.resource.contentType.matches('video/.*') || request.resource.contentType.matches('audio/.*')
+      || request.resource.contentType in ['application/pdf', 'text/plain', 'text/csv', 'application/zip', 'application/msword', 'application/vnd.ms-excel', 'application/vnd.ms-powerpoint']
+      || request.resource.contentType.matches('application/vnd\\.openxmlformats-officedocument\\..*') || request.resource.contentType.matches('application/vnd\\.oasis\\.opendocument\\..*'); }
+
+    // private chat files: only members of that chat (the chat id is the folder name)
+    match /chat/{chat}/{uid}/{file=**} {
+      allow read: if active() && request.auth.uid in firestore.get(/databases/(default)/documents/chats/$(chat)).data.members;
+      allow create: if active() && uid == request.auth.uid && request.auth.uid in firestore.get(/databases/(default)/documents/chats/$(chat)).data.members && request.resource.size < 60 * 1024 * 1024 && okType();
+      allow delete: if active() && request.auth.uid in firestore.get(/databases/(default)/documents/chats/$(chat)).data.members;
+    }
+    // requirement forms: the federation and the club concerned read and upload; ANY kind of file is accepted (only things that run in a browser are refused), up to 100 MB
+    function anyType() { return !(request.resource.contentType.matches('text/html') || request.resource.contentType.matches('application/javascript') || request.resource.contentType.matches('text/javascript') || request.resource.contentType.matches('application/x-.*sh') || request.resource.contentType.matches('application/x-msdownload')); }
+    function formClub(f) { return firestore.get(/databases/(default)/documents/legal_requests/$(f)).data.get('clubId', ''); }
+    function formOpen(f) { return firestore.get(/databases/(default)/documents/legal_requests/$(f)).data.get('shareOn', true) != false && firestore.get(/databases/(default)/documents/legal_requests/$(f)).data.get('status', '') != 'Accepted'; }
+    function formOn(f) { return firestore.get(/databases/(default)/documents/legal_requests/$(f)).data.get('shareOn', true) != false; }
+    match /legalreq/{form}/{file=**} {
+      allow read: if formOn(form) || isStaff() || (isClub() && formClub(form) == myClubId());
+      allow create, update: if (isStaff() || (signedIn() && isClub() && formClub(form) == myClubId()) || formOpen(form)) && request.resource.size < 100 * 1024 * 1024 && anyType();
+      allow delete: if isStaff() || (isClub() && formClub(form) == myClubId()) || formOpen(form);
+    }
+    match /site/{file=**} {
+      allow read: if true;
+      allow create, update: if isStaff() && request.resource.size < 200 * 1024 * 1024 && okType();
+      allow delete: if isStaff();
+    }
+    // federation legal papers: office only
+    match /legal/{file=**} {
+      allow read: if isStaff();
+      allow create, update: if isStaff() && request.resource.size < 25 * 1024 * 1024 && okType();
+      allow delete: if isStaff();
+    }
+    match /clubs/{club}/{file=**} {
+      allow read: if isStaff() || (isClub() && club == myClubId() && myClubId() != '');
+      allow create, update: if (isStaff() || (isClub() && club == myClubId() && myClubId() != '')) && request.resource.size < 25 * 1024 * 1024 && okType();
+      allow delete: if isStaff() || (isClub() && club == myClubId() && myClubId() != '');
+    }
+    match /{other=**} { allow read, write: if false; }
+  }
+}

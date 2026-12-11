@@ -1,0 +1,570 @@
+rules_version = '2';
+// RULES v3 (club approval simplified). If you do not see this line in the Firebase console Rules editor, the new file is NOT published yet.
+// Rwanda Kungfu Wushu: Firestore rules (organisation / federation AND clubs, in one file).
+// Paste in Firebase console > Firestore Database > Rules > Publish. These rules are written for exactly what the app does.
+//
+// How the two sides connect (one Firebase project serves both; Firestore allows ONE rules file per project):
+//   PART 1  Organisation / Federation: the office (President ... Assistant NTC) and the officials (referees, medical, discipline ...)
+//           can read and write everything of the federation, and they see every club.
+//   PART 2  Clubs: head, vice-head, secretary, treasurer and coaches can write ONLY records that carry their own club id
+//           (their students, coaches, training times, equipment, attendance, news, events, certificates, fees, their own club page).
+//           A club identity can also be added to a federation e-mail (clubProfiles) and counts after approval + private code.
+//   PART 3  The bridge: self-registered clubs, the public club list, club accounts, and the approval records both sides use.
+service cloud.firestore {
+  match /databases/{db}/documents {
+
+    // ---------- who is asking ----------
+    function signedIn() { return request.auth != null; }
+    function uref() { return /databases/$(db)/documents/users/$(request.auth.uid); }
+    function active() { return signedIn() && exists(uref()) && get(uref()).data.status == 'active'; }
+    function role() { return get(uref()).data.role; }
+    // President, Vice President, Secretary General, Administrator
+    function isExec() { return active() && role() in ['president', 'vice_president', 'sg', 'admin']; }
+    // Executive plus the office team who run the database and the website
+    function isMedia() { return active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'it_officer', 'comms']; }
+    function isStaff() { return active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'treasurer', 'it_officer', 'comms', 'technical_director', 'ntc', 'assistant_ntc']; }
+    // A second, club-only identity on the SAME e-mail login (for example the President who is also head of a club).
+    // It exists in clubProfiles/{uid} and counts only after the office approved it and the person typed the private code (status active).
+    function cpUid() { return /databases/$(db)/documents/clubProfiles/$(request.auth.uid); }
+    function cpRole() { return active() && exists(cpUid()) && get(cpUid()).data.status == 'active' ? get(cpUid()).data.role : ''; }
+    // club officer identity (head, vice, secretary, treasurer, coach, assistant coach, media, equipment, medical, discipline)
+    function cpOk() { return cpRole() in ['coach', 'club_manager', 'club_vice', 'club_secretary', 'club_treasurer', 'club_assistant', 'club_media', 'club_equipment', 'club_medical', 'club_discipline']; }
+    // club member identity (a student or a parent) on the same e-mail login
+    function cpMember() { return cpRole() in ['athlete', 'parent']; }
+    // the athletes this login may see and pay for: those linked to the ordinary account or to the club member identity
+    function ownsAthlete(aid) {
+      return aid != '' && active() && (aid == get(uref()).data.get('athleteId', '') || aid in get(uref()).data.get('athleteIds', [])
+        || (cpMember() && (aid == get(cpUid()).data.get('athleteId', '') || aid in get(cpUid()).data.get('athleteIds', []))));
+    }
+    // the role used for club rights: the club identity when there is one, otherwise the ordinary role
+    function clubRole() { return cpOk() ? get(cpUid()).data.role : role(); }
+    function isOfficial() { return active() && (!(role() in ['athlete', 'parent', 'pending']) || cpOk()); }
+    function isClub() { return active() && (role() in ['coach', 'club_manager', 'club_vice', 'club_secretary', 'club_treasurer', 'club_assistant', 'club_media', 'club_equipment', 'club_medical', 'club_discipline'] || cpOk()); }
+    function myClubId() { return (cpOk() || cpMember()) ? get(cpUid()).data.get('clubId', '') : get(/databases/$(db)/documents/users/$(request.auth.uid)).data.get('clubId', ''); }
+    // Every role except athletes and parents (a club identity counts as an official too)
+    // federation side: judged by the ordinary role only, so a President who also holds a club account keeps full office rights
+    function fedSide() { return active() && !(role() in ['athlete', 'parent', 'pending', 'coach', 'club_manager', 'club_vice', 'club_secretary', 'club_treasurer', 'club_assistant', 'club_media', 'club_equipment', 'club_medical', 'club_discipline']); }
+    // a record that belongs to my club (it carries my club id)
+    function mineData(d) { return myClubId() != '' && d.get('clubId', '') == myClubId(); }
+    // a record about one of my club's athletes (grading, entry, result, discipline, health)
+    function athleteMine(d) { return myClubId() != '' && d.get('athleteId', '') != '' && exists(/databases/$(db)/documents/athletes/$(d.athleteId)) && get(/databases/$(db)/documents/athletes/$(d.athleteId)).data.get('clubId', '') == myClubId(); }
+    // The club approves its own people. Head and Vice-Head can approve every position except Head of Club (the federation approves that one);
+    // the Secretary approves students and parents. Only requests that name THEIR club (reqClubId) and only inside their club.
+    function clubApprovable(r) { return r in ['parent', 'athlete', 'coach', 'club_assistant', 'club_media', 'club_equipment', 'club_medical', 'club_discipline', 'club_treasurer', 'club_secretary', 'club_vice']; }
+    // Which of the three leaders may approve: the Head of Club always; the Vice-Head and Secretary only when the Head has not named a smaller group (clubs/{id}.approvers).
+    function clubApproverOk() { return clubRole() == 'club_manager' || !('approvers' in get(/databases/$(db)/documents/clubs/$(myClubId())).data) || get(/databases/$(db)/documents/clubs/$(myClubId())).data.approvers.size() == 0 || request.auth.uid in get(/databases/$(db)/documents/clubs/$(myClubId())).data.approvers; }
+    function clubCanApprove(rr) { return myClubId() != '' && clubApproverOk() && ((clubRole() in ['club_manager', 'club_vice'] && clubApprovable(rr)) || (clubRole() == 'club_secretary' && rr in ['parent', 'athlete'])); }
+    // The club makes the person "active" straight away: no code, no federation step.
+    function clubDecision(d, old) {
+      return myClubId() != '' && old.get('status', '') == 'pending' && old.get('reqClubId', '') == myClubId()
+        && d.diff(old).affectedKeys().hasOnly(['status', 'role', 'clubId', 'athleteId', 'athleteIds', 'approvedBy', 'approvedAt', 'reason'])
+        && ((d.status == 'rejected' && clubApproverOk()) || (d.status in ['approved', 'active'] && clubCanApprove(d.role) && d.get('clubId', '') == myClubId()));
+    }
+    // RULES v3 helper: the signed-in Head / Vice-Head / Secretary of a club, looking at a pending request that names THEIR club
+    function clubSimple(old) {
+      return signedIn() && exists(uref()) && get(uref()).data.get('status', '') == 'active'
+        && get(uref()).data.get('role', '') in ['club_manager', 'club_vice', 'club_secretary']
+        && get(uref()).data.get('clubId', '') != ''
+        && old.get('status', '') == 'pending' && old.get('reqClubId', '') == get(uref()).data.get('clubId', '');
+    }
+    function clubLeadSees(d) { return active() && clubRole() in ['club_manager', 'club_vice', 'club_secretary'] && myClubId() != '' && (d.get('reqClubId', '') == myClubId() || d.get('clubId', '') == myClubId()); }
+    function isPresident() { return active() && role() == 'president'; }
+    // The President plus the (at most three) people the President named in settings/general.approvers
+    function isApprover() { return isPresident() || (active() && exists(/databases/$(db)/documents/settings/general) && request.auth.uid in get(/databases/$(db)/documents/settings/general).data.get('approvers', [])); }
+    function isNameEditor() { return active() && request.auth.uid in get(/databases/$(db)/documents/settings/general).data.get('nameEditors', []); }
+
+    // ---------- public website (anyone reads, only the office writes) ----------
+    // the automation switches and the published rankings: only the President's team, the IT officer and the Secretary (same people who see Settings > Automation)
+    function autoDoc(id) { return id in ['automation', 'automation_status', 'rankings_pub']; }
+    function autoEditor() { return active() && role() in ['president', 'vice_president', 'sg', 'admin', 'it_officer', 'secretary']; }
+    match /settings/{id} {
+      allow read: if true;
+      // only the President may touch the list of approvers
+      allow create: if isStaff() && (!autoDoc(id) || autoEditor()) && (id != 'general' || isPresident() || !('approvers' in request.resource.data));
+      allow update: if isStaff() && (!autoDoc(id) || autoEditor()) && (id != 'general' || isPresident()
+                        || (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['approvers'])));
+      allow delete: if isStaff() && (!autoDoc(id) || autoEditor()) && (id != 'general' || isPresident());
+      // people the President allowed may switch Organisation / Federation and edit the logo style, nothing else
+      allow update: if id == 'general' && isNameEditor()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['orgType', 'baseName', 'logoFlag', 'logoIcons', 'logoPoses']);
+    }
+
+    // ---------- anti-fake verification + live competition ----------
+    // verify/{code}: anyone who holds the 12-digit code can read that one record (no listing). Only staff write it.
+    match /verify/{code} {
+      allow get: if true;
+      allow list: if isOfficial();
+      allow create, update: if isStaff() || (active() && clubRole() in ['club_manager', 'club_vice', 'club_secretary'] && myClubId() != '' && request.resource.data.get('clubId', '') == myClubId());
+      allow delete: if isStaff();
+    }
+    // live/{id}: published rules and scores, public on purpose. Judges and officials write.
+    // a club head whose club competition the federation has approved (the competition record has the same id as the notice)
+    function hostHead(cid) { return cid is string && active() && role() == 'club_manager' && exists(/databases/$(db)/documents/club_comps/$(cid)) && get(/databases/$(db)/documents/club_comps/$(cid)).data.status == 'Approved' && get(/databases/$(db)/documents/club_comps/$(cid)).data.get('clubId', '') == myClubId(); }
+    function isJudge() { return active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'technical_director', 'ntc', 'assistant_ntc', 'referee', 'competition_manager']; }
+    match /live/{id} {
+      allow read: if true;
+      allow write: if isJudge();
+    }
+    match /results_archive/{id} {
+      allow read: if true;
+      allow create, update: if isJudge();
+      allow delete: if isExec();
+    }
+    match /judge_events/{id} {
+      allow read: if isOfficial();
+      allow create, update: if isJudge() || hostHead(request.resource.data.get('competitionId', ''));
+      allow delete: if isJudge() || hostHead(resource.data.get('competitionId', ''));
+    }
+    match /judge_setup/{id} {
+      allow read: if isOfficial();
+      allow create, update, delete: if isJudge() || hostHead(id);
+    }
+    match /judge_votes/{id} {
+      allow read: if isOfficial();
+      allow create, update: if isJudge() || (isClub() && request.resource.data.clubId == myClubId() && request.resource.data.by == request.auth.uid);
+      allow delete: if isJudge();
+    }
+    match /judge_scores/{id} {
+      allow read: if isOfficial();
+      allow create, update: if isJudge() || hostHead(request.resource.data.get('competitionId', ''));
+      allow delete: if isJudge() || hostHead(resource.data.get('competitionId', ''));
+    }
+    match /imgs/{id}  { allow read: if true; allow write: if isStaff(); }
+    match /texts/{id} { allow read: if true; allow write: if isStaff(); }
+
+    // ---------- club registration form (public: send only) ----------
+    // confidential safeguarding reports: anyone may send one (no account); only the President's team reads them
+    match /safeguarding_reports/{id} {
+      allow create: if request.resource.data.keys().hasOnly(['status', 'ref', 'at', 'kind', 'when', 'where', 'who', 'what', 'name', 'contact', 'source'])
+                    && request.resource.data.keys().hasAll(['status', 'ref', 'what', 'kind'])
+                    && request.resource.data.status == 'new'
+                    && request.resource.data.what is string && request.resource.data.what.size() >= 5 && request.resource.data.what.size() <= 4000
+                    && request.resource.data.kind is string && request.resource.data.kind.size() <= 120
+                    && request.resource.data.ref is string && request.resource.data.ref.size() <= 40;
+      allow read, update: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'discipline'];
+      allow delete: if isExec();
+    }
+    // messages from the website Contact page
+    match /contact_messages/{id} {
+      allow create: if request.resource.data.keys().hasOnly(['status', 'at', 'name', 'contact', 'message', 'source'])
+                    && request.resource.data.keys().hasAll(['status', 'message'])
+                    && request.resource.data.status == 'new'
+                    && request.resource.data.message is string && request.resource.data.message.size() >= 3 && request.resource.data.message.size() <= 3000
+                    && request.resource.data.get('name', '').size() < 160 && request.resource.data.get('contact', '').size() < 200;
+      allow read, update: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'comms'];
+      allow delete: if isExec();
+    }
+    // legal and compliance documents (registration, constitution, tax, reports to the Rwanda Governance Board and other authorities)
+    match /compliance_docs/{id} {
+      allow read: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'treasurer', 'it_officer'];
+      allow create, update: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'treasurer'];
+      allow delete: if isExec();
+    }
+    // yearly plan and budget (office only)
+    match /budget_lines/{id} {
+      allow read: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'treasurer'];
+      allow create, update: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'treasurer'];
+      allow delete: if isExec();
+    }
+    // federation tools added in Dec 2026
+    match /travel_entries/{id} {
+      allow read: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'technical_director', 'competition_manager'];
+      allow create, update: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'technical_director', 'competition_manager'];
+      allow delete: if isExec();
+    }
+    match /licences/{id} {
+      allow read: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'technical_director', 'it_officer'];
+      allow create, update: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'technical_director'];
+      allow delete: if isExec();
+    }
+    match /letters/{id} {
+      allow read: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary'];
+      allow create, update: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary'];
+      allow delete: if isExec();
+    }
+    match /newsletters/{id} {
+      allow read: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'comms'];
+      allow create, update: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'comms'];
+      allow delete: if isExec();
+    }
+    match /library/{id} {
+      allow read: if active();
+      allow create, update: if active() && (role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'technical_director'] || clubRole() == 'coach');
+      allow delete: if isExec() || role() == 'technical_director';
+    }
+    match /volunteers/{id} {
+      allow create: if request.resource.data.keys().hasOnly(['name', 'phone', 'email', 'skills', 'available', 'status', 'source', 'at']) && request.resource.data.status == 'New' && request.resource.data.name is string && request.resource.data.name.size() < 130 && request.resource.data.get('phone', '').size() < 40
+                    && request.resource.data.get('email', '').size() < 160 && request.resource.data.get('skills', '').size() < 300 && request.resource.data.get('available', '').size() < 40;
+      allow read: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'comms', 'competition_manager'];
+      allow update: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'comms'];
+      allow delete: if isExec();
+    }
+    match /subscribers/{id} {
+      allow create: if request.resource.data.keys().hasOnly(['email', 'name', 'status', 'at', 'source']) && request.resource.data.email is string && request.resource.data.email.size() > 4 && request.resource.data.email.size() < 160 && request.resource.data.get('name', '').size() < 130 && request.resource.data.status == 'Active';
+      allow read, update: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'comms'];
+      allow delete: if isExec();
+    }
+    match /outbox/{id} {
+      allow create: if active() && isOfficial();
+      allow read: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'it_officer'];
+      allow update: if false;
+      allow delete: if isExec();
+    }
+    match /pay_requests/{id} {
+      allow create: if active() && (role() in ['president', 'vice_president', 'sg', 'admin', 'treasurer'] || clubRole() in ['club_manager', 'club_treasurer']);
+      allow read: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'treasurer', 'it_officer'];
+      allow update: if false;
+      allow delete: if isExec();
+    }
+    // staff acknowledgements of the code of conduct and privacy policy (one per person, cannot be changed or deleted)
+    match /policy_acks/{uid} {
+      allow read: if isExec() || (request.auth != null && request.auth.uid == uid);
+      allow create: if request.auth != null && request.auth.uid == uid && request.resource.data.keys().hasOnly(['uid', 'name', 'role', 'version', 'at']) && request.resource.data.uid == uid;
+      allow update: if request.auth != null && request.auth.uid == uid && request.resource.data.version != resource.data.version && request.resource.data.uid == uid;
+      allow delete: if false;
+    }
+    // requests to see or delete one's own data (Law No. 058/2021); the office answers them
+    match /data_requests/{id} {
+      allow create: if request.auth != null && request.resource.data.uid == request.auth.uid && request.resource.data.keys().hasOnly(['uid', 'name', 'email', 'kind', 'note', 'status', 'at']) && request.resource.data.status == 'new';
+      allow read: if isExec() || (request.auth != null && resource.data.uid == request.auth.uid);
+      allow update, delete: if isExec();
+    }
+    match /club_submissions/{id} {
+      allow create: if request.resource.data.keys().hasOnly(['status', 'ref', 'at', 'lang', 'club', 'students', 'count', 'invitedAs', 'source', 'clubId'])
+                    && request.resource.data.keys().hasAll(['status', 'ref', 'club', 'students'])
+                    && request.resource.data.status == 'new'
+                    && request.resource.data.ref is string && request.resource.data.ref.size() <= 40
+                    && request.resource.data.club is map
+                    && request.resource.data.club.name is string && request.resource.data.club.name.size() > 0 && request.resource.data.club.name.size() < 160
+                    && request.resource.data.students is list && request.resource.data.students.size() <= 500;
+      allow read, update: if isStaff() || (isClub() && resource.data.clubId == myClubId());
+      allow delete: if isExec();
+    }
+    // a club leader may send forms for his own club; only the office reads the history
+    match /club_invites/{id} { allow read, update, delete: if isStaff(); allow create: if isStaff() || isClub(); }
+    match /club_files/{id} {
+      allow read: if isOfficial();
+      allow create, update, delete: if isStaff() || isClub();
+    }
+
+    // ---------- people ----------
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isStaff() || isApprover() || clubLeadSees(resource.data));
+      // (a) anyone signed in may ask to join: role and status are forced to "pending"
+      // (b) the first account (the one that holds config/bootstrap) becomes the President
+      allow create: if signedIn() && request.auth.uid == uid && (
+          (request.resource.data.role == 'pending' && request.resource.data.status == 'pending'
+            && !('approvedBy' in request.resource.data) && !('clubId' in request.resource.data))
+          || (exists(/databases/$(db)/documents/config/bootstrap)
+            && get(/databases/$(db)/documents/config/bootstrap).data.uid == request.auth.uid
+            && request.resource.data.role == 'president' && request.resource.data.status == 'active'));
+      // Roles and approvals: only the President and the named approvers (nobody can make a new President except the President).
+      allow update: if signedIn() && (
+          isPresident()
+          || (isApprover() && request.resource.data.get('role', '') != 'president' && resource.data.get('role', '') != 'president')
+          // the club approves its own people (see clubDecision above)
+          || (active() && clubDecision(request.resource.data, resource.data))
+          // RULES v3: the same club approval written in the simplest possible way (own club only, own pending request only)
+          || (clubSimple(resource.data) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'role', 'clubId', 'athleteId', 'athleteIds', 'approvedBy', 'approvedAt', 'reason'])
+              && request.resource.data.status in ['active', 'rejected']
+              && request.resource.data.get('role', '') in (role() == 'club_secretary' ? ['parent', 'athlete', 'pending'] : ['parent', 'athlete', 'coach', 'club_assistant', 'club_media', 'club_equipment', 'club_medical', 'club_discipline', 'club_treasurer', 'club_secretary', 'club_vice', 'pending'])
+              && request.resource.data.get('clubId', resource.data.get('clubId', '')) in ['', get(uref()).data.get('clubId', 'none')])
+          // first sign-in: the person types the private code that was made for this account only
+          || (request.auth.uid == uid && resource.data.status == 'approved' && request.resource.data.status == 'active'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'codeTry'])
+              && request.auth.token.email_verified == true)
+          // the person may clear the code they typed
+          || (request.auth.uid == uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['codeTry'])
+              && request.resource.data.codeTry == '')
+          // ordinary self edits (name, phone, photo, preferences, last seen)
+          || (request.auth.uid == uid
+              && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'status', 'approvedBy', 'approvedAt', 'clubId', 'athleteId', 'athleteIds', 'codeTry'])));
+      allow delete: if isPresident();
+    }
+
+    // ---------- public list of club names (so people can pick their club before they have an account) ----------
+    // Only the name and place are public. Staff keep it in step with the clubs list; a club that registers itself writes its own line.
+    match /club_directory/{id} {
+      allow read: if true;
+      allow create, update: if isStaff() || (signedIn() && id == 'sr_' + request.auth.uid
+          && request.resource.data.keys().hasOnly(['name', 'district', 'province', 'status', 'selfRegistered', 'createdBy', 'at'])
+          && request.resource.data.createdBy == request.auth.uid && request.resource.data.name is string
+          && request.resource.data.name.size() > 1 && request.resource.data.name.size() < 120);
+      allow delete: if isStaff();
+    }
+    // (the self-registration of a club is part of match /clubs below)
+    // The club-only identity (see cpOk above). The person asks (pending); the President or a named approver approves and gives the club and position;
+    // then the person opens it with the private code made for it (activations/club_{uid}).
+    match /clubProfiles/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isStaff() || clubLeadSees(resource.data));
+      allow create: if signedIn() && request.auth.uid == uid && active()
+          && request.resource.data.status == 'pending' && request.resource.data.role == 'pending'
+          && request.resource.data.keys().hasOnly(['uid', 'name', 'email', 'phone', 'requestedRole', 'reqClubId', 'reqClubName', 'note', 'childNames', 'status', 'role', 'created'])
+          && request.resource.data.requestedRole in ['coach', 'club_manager', 'club_vice', 'club_secretary', 'club_treasurer', 'club_assistant', 'club_media', 'club_equipment', 'club_medical', 'club_discipline', 'athlete', 'parent'];
+      allow update: if isApprover() || (active() && clubDecision(request.resource.data, resource.data))
+          || (request.auth.uid == uid && resource.data.status == 'approved' && request.resource.data.status == 'active'
+              && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'codeTry'])
+              && request.auth.token.email_verified == true)
+          || (request.auth.uid == uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['codeTry']) && request.resource.data.codeTry == '');
+      allow delete: if isApprover();
+    }
+    // media desk: the private automation link and the list of what was shared
+    match /social_config/{id} { allow read, write: if isMedia(); }
+    match /social_posts/{id} { allow read, create, update: if isMedia(); allow delete: if isStaff(); }
+    // one private sign-in code per approved account; the person never reads it, they only type it
+    match /activations/{uid} {
+      allow read, create, update, delete: if isApprover();
+    }
+    // e-mail keys stop one person opening two accounts with dotted or "+" versions of an address
+    match /emailKeys/{key} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.resource.data.uid == request.auth.uid;
+      allow update, delete: if isExec();
+    }
+    // config/bootstrap is written once, by the very first account
+    match /config/{id} {
+      allow read: if signedIn();
+      allow create: if signedIn() && id == 'bootstrap' && request.resource.data.uid == request.auth.uid;
+      allow update, delete: if isExec();
+    }
+
+    // ---------- private records ----------
+    match /audit_logs/{id} {
+      allow read: if isStaff();
+      allow create: if active();
+      allow update, delete: if false;
+    }
+    // ---------- private chat: only the people a chat or message was sent to can read it ----------
+    match /chat_people/{id} {
+      allow read: if active();
+      allow create, update: if active() && id == request.auth.uid && request.resource.data.uid == request.auth.uid;
+      allow delete: if isExec() || (active() && id == request.auth.uid);
+    }
+    match /chats/{id} {
+      allow read: if active() && request.auth.uid in resource.data.members;
+      allow create: if active() && request.auth.uid in request.resource.data.members && request.resource.data.createdBy == request.auth.uid
+                    && request.resource.data.members.size() <= 300
+                    && ((request.resource.data.type == 'group' && isOfficial())
+                        || (request.resource.data.type == 'dm' && request.resource.data.members.size() == 2
+                            && (!(role() in ['athlete', 'parent'])
+                                || !(get(/databases/$(db)/documents/users/$(request.resource.data.members[0] == request.auth.uid ? request.resource.data.members[1] : request.resource.data.members[0])).data.get('role', 'pending') in ['athlete', 'parent', 'pending']))));
+      allow update: if active() && (
+                    (request.auth.uid in resource.data.members && (
+                      request.auth.uid in resource.data.get('admins', [])
+                      || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastAt', 'lastText', 'lastFrom'])
+                      // in a private chat, both people may pin a message and set disappearing messages
+                      || (resource.data.type == 'dm' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pinned', 'ttl']))
+                      || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'admins'])
+                          && resource.data.members.toSet().difference(request.resource.data.members.toSet()) == [request.auth.uid].toSet()
+                          && request.resource.data.members.toSet().difference(resource.data.members.toSet()).size() == 0)))
+                    // joining a group with its invite link
+                    || (!(request.auth.uid in resource.data.members) && resource.data.type == 'group' && resource.data.get('inviteCode', '') != ''
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members', 'joinCode'])
+                        && request.resource.data.joinCode == resource.data.inviteCode
+                        && request.resource.data.members.size() <= 300
+                        && request.resource.data.members.toSet().difference(resource.data.members.toSet()) == [request.auth.uid].toSet()
+                        && resource.data.members.toSet().difference(request.resource.data.members.toSet()).size() == 0));
+      allow delete: if active() && (request.auth.uid in resource.data.get('admins', []) || isExec());
+    }
+    match /chat_files/{id} {
+      // pieces of a picture, voice note or file sent in a chat when Cloud Storage cannot be used
+      allow read: if active() && request.auth.uid in resource.data.members;
+      allow create, update: if active() && request.auth.uid in request.resource.data.members
+                    && request.auth.uid in get(/databases/$(db)/documents/chats/$(request.resource.data.chatId)).data.members
+                    && request.resource.data.keys().hasOnly(['chatId', 'members', 'd', 'i', 'n', 'mime', 'at'])
+                    && request.resource.data.d is string && request.resource.data.d.size() < 800000;
+      allow delete: if active() && request.auth.uid in resource.data.members;
+    }
+    match /chat_msgs/{id} {
+      allow read: if active() && request.auth.uid in resource.data.members;
+      allow create: if active() && request.resource.data.from.uid == request.auth.uid && request.auth.uid in request.resource.data.members
+                    && exists(/databases/$(db)/documents/chats/$(request.resource.data.chatId))
+                    && get(/databases/$(db)/documents/chats/$(request.resource.data.chatId)).data.members == request.resource.data.members
+                    && (!get(/databases/$(db)/documents/chats/$(request.resource.data.chatId)).data.get('onlyAdmins', false)
+                        || request.auth.uid in get(/databases/$(db)/documents/chats/$(request.resource.data.chatId)).data.get('admins', []))
+                    && request.resource.data.get('text', '').size() <= 4000;
+      allow update: if active() && request.auth.uid in resource.data.members && (
+                    // reactions, delivered and read ticks, poll votes: anyone in the chat
+                    request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions', 'readBy', 'deliveredTo', 'votes'])
+                    // a view-once message may be marked opened and then emptied by anyone it was sent to; a screenshot attempt is noted
+                    || (resource.data.get('once', false) == true
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['viewedBy', 'text', 'url', 'path', 'gone', 'dev', 'shots']))
+                    // the sender may edit or delete a message for everyone
+                    || (resource.data.from.uid == request.auth.uid
+                        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['text', 'edited', 'editedAt', 'deleted', 'url', 'path', 'poll', 'loc', 'contact', 'votes', 'mentions', 'mentionNames'])));
+      // the sender and the main staff may delete; any member may clear a message whose disappearing time has passed
+      allow delete: if active() && (resource.data.from.uid == request.auth.uid || isExec()
+                    || (request.auth.uid in resource.data.members && resource.data.get('expireAt', 0) > 0 && request.time.toMillis() > resource.data.expireAt));
+    }
+    // voice and video calls: the signals between two people
+    match /chat_calls/{id} {
+      allow read: if active() && request.auth.uid in resource.data.members;
+      allow create: if active() && request.resource.data.from.uid == request.auth.uid && request.auth.uid in request.resource.data.members && request.resource.data.members.size() == 2;
+      allow update: if active() && request.auth.uid in resource.data.members;
+      allow delete: if active() && request.auth.uid in resource.data.members;
+    }
+    match /chat_ice/{id} {
+      allow read: if active() && request.auth.uid in resource.data.members;
+      allow create: if active() && request.resource.data.from == request.auth.uid && request.auth.uid in request.resource.data.members;
+      allow delete: if active() && request.auth.uid in resource.data.members;
+    }
+    // status: seen by everyone who is signed in, gone after 24 hours
+    match /chat_status/{id} {
+      allow read: if active();
+      allow create: if active() && request.resource.data.uid == request.auth.uid && request.resource.data.get('d', '').size() < 600000 && request.resource.data.get('text', '').size() <= 400;
+      allow update: if active() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['viewedBy']);
+      allow delete: if active() && (resource.data.uid == request.auth.uid || isExec() || request.time.toMillis() > resource.data.get('expireAt', 0));
+    }
+    // reports about a message: written by anybody, read only by the main staff
+    match /chat_reports/{id} {
+      allow create: if active() && request.resource.data.by == request.auth.uid;
+      allow read, delete: if isExec();
+    }
+    // the extra security PIN step of the staff: only the owner can read or write it
+    match /staff_pins/{uid} {
+      allow read, write: if active() && request.auth.uid == uid;
+    }
+    // devices that want a notification when the site is closed
+    match /push_tokens/{uid} {
+      allow read, write: if active() && request.auth.uid == uid;
+    }
+
+    match /notifications/{id} {
+      allow read, update, delete: if active() && (resource.data.to == request.auth.uid || resource.data.toRole == role() || isExec());
+      allow create: if active();
+    }
+    match /pending_changes/{id} {
+      allow read: if isStaff() || (active() && resource.data.by.uid == request.auth.uid);
+      allow create: if active();
+      allow update, delete: if isExec();
+    }
+    // old one-way messages (kept only for the office; the new private chat replaces them)
+    match /messages/{id} {
+      allow read: if isStaff() || (active() && resource.data.from.uid == request.auth.uid);
+      allow create: if false;
+      allow update, delete: if isStaff() || (active() && resource.data.from.uid == request.auth.uid);
+    }
+    match /payments/{id} {
+      // office and club officers read; a student or parent reads only the payments of their own children
+      allow read: if isOfficial() || ownsAthlete(resource.data.get('athleteId', ''));
+      // the club's own fees: heads, vice-heads and treasurers write only records of their own club
+      allow write: if isStaff() || (active() && clubRole() in ['club_manager', 'club_vice', 'club_treasurer'] && request.resource.data.get('clubId', '') == myClubId() && myClubId() != '');
+      // a parent or student reports a payment for their own child: it stays Pending until the club treasurer or the office confirms it
+      allow create: if active() && request.resource.data.get('selfReported', false) == true && request.resource.data.status == 'Pending'
+          && ownsAthlete(request.resource.data.get('athleteId', '')) && request.resource.data.get('clubId', '') in ['', myClubId()]
+          && request.resource.data.get('amount', 0) is number && request.resource.data.get('amount', 0) > 0 && request.resource.data.get('amount', 0) < 100000000;
+      allow delete: if isStaff() || (active() && clubRole() == 'club_manager' && resource.data.get('clubId', '') == myClubId());
+    }
+
+    // =====================================================================
+    // PART 1 + PART 2: sport records. Federation side writes everything; a club writes only its own.
+    // (Reads: every approved member reads, and the app shows each person only their part. Writes are what these rules lock.)
+    // =====================================================================
+
+    // The clubs list. The office edits every club. A club's head or vice-head edits only its own page (profile, logo, team), never the status.
+    match /clubs/{id} {
+      allow read: if active();
+      allow create: if isStaff()
+          || (signedIn() && id == 'sr_' + request.auth.uid
+              && request.resource.data.get('selfRegistered', false) == true && request.resource.data.get('createdBy', '') == request.auth.uid
+              && request.resource.data.keys().hasOnly(['name', 'master', 'phone', 'masterEmail', 'province', 'district', 'address', 'status', 'selfRegistered', 'createdBy', 'createdAt', 'source'])
+              && request.resource.data.name is string && request.resource.data.name.size() > 1 && request.resource.data.name.size() < 120);
+      allow update: if isStaff()
+          || (active() && clubRole() in ['club_manager', 'club_vice'] && id == myClubId()
+              && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['status', 'selfRegistered', 'createdBy', 'createdAt']));
+      allow delete: if isExec();
+    }
+
+    // Club competitions: the club head notifies, only the federation approves (a club can never approve itself)
+    // ---------- TWO PROJECTS, ONE RULES FILE ----------
+    // Publish THIS SAME FILE in both Firebase projects: rkwf-c4ea0 (federation) and rkwf-clubs (clubs).
+    // Club -> federation "Push": the club writes into the FEDERATION project, collection club_pushes, WITHOUT signing in there.
+    // It is accepted only when the club shows the secret key that the federation office created for that club (club_keys/{clubId}).
+    function pushOk(d, id) {
+      return d.keys().hasOnly(['fedClubId', 'clubName', 'col', 'rid', 'title', 'data', 'key', 'at', 'by'])
+        && d.fedClubId is string && d.key is string && d.col is string && d.rid is string && d.data is map
+        && d.col in ['athletes', 'coaches', 'attendance', 'payments', 'gradings', 'certificates', 'announcements', 'schedule', 'events', 'equipment', 'incidents', 'club_papers', 'meetings']
+        && id.matches(d.fedClubId + '__.*')
+        && exists(/databases/$(db)/documents/club_keys/$(d.fedClubId))
+        && get(/databases/$(db)/documents/club_keys/$(d.fedClubId)).data.key == d.key;
+    }
+    // RULES v3 probe: the app reads this empty path to learn whether THIS file is the one published in the project
+    match /rules_probe/{id} { allow read: if true; allow write: if false; }
+
+    match /club_pushes/{id} {
+      allow read: if isStaff();
+      allow create: if isStaff() || pushOk(request.resource.data, id);
+      allow update: if isStaff() || pushOk(request.resource.data, id);
+      allow delete: if isStaff();
+    }
+    // the secret keys: made and read only by the President, executives and the Secretary of the federation
+    match /club_keys/{id} {
+      allow read, write: if active() && role() in ['president', 'vice_president', 'sg', 'admin', 'secretary'];
+    }
+    // in the CLUB project: the club's own copy of its Club ID + key, readable only by its Head and Vice-Head
+    match /club_secret/{id} {
+      allow read, write: if active() && clubRole() in ['club_manager', 'club_vice'] && id == myClubId();
+    }
+
+    match /legal_requests/{id} {
+      // the link sent by WhatsApp / e-mail opens ONE form for whoever holds it (the form id is the secret); the federation can switch the link off (shareOn = false)
+      function linkOn() { return resource.data.get('shareOn', true) != false; }
+      function linkOpen() { return linkOn() && resource.data.get('status', '') != 'Accepted'; }
+      allow get: if linkOn() || isStaff() || (isClub() && resource.data.get('clubId', '') == myClubId() && resource.data.get('status', 'Draft') != 'Draft');
+      allow list: if isStaff() || (isClub() && resource.data.get('clubId', '') == myClubId() && resource.data.get('status', 'Draft') != 'Draft');
+      allow create, delete: if isStaff();
+      allow update: if isStaff()
+        || (isClub() && resource.data.get('clubId', '') == myClubId() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['answers', 'extra', 'submitted', 'submittedAt', 'submittedBy', 'updatedAt']))
+        || (linkOpen() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['answers', 'extra', 'submitted', 'submittedAt', 'submittedBy', 'updatedAt']));
+    }
+    // pieces of a requirement-form file kept in the database when Cloud Storage cannot be used (id = formId_fileId_part)
+    match /legal_files/{id} {
+      function lfForm() { return get(/databases/$(db)/documents/legal_requests/$(id.split('_')[0])).data; }
+      function lfOpen() { return lfForm().get('shareOn', true) != false; }
+      allow get: if lfOpen() || isStaff() || (isClub() && lfForm().get('clubId', '') == myClubId());
+      allow list: if isStaff();
+      allow create, update: if lfOpen() && lfForm().get('status', '') != 'Accepted' && request.resource.data.keys().hasOnly(['d', 'i', 'n', 'at']) && request.resource.data.d is string && request.resource.data.d.size() < 800000;
+      allow delete: if lfOpen() || isStaff() || (isClub() && lfForm().get('clubId', '') == myClubId());
+    }
+    match /club_comps/{id} {
+      allow read: if active() && (fedSide() || (isClub() && mineData(resource.data)));
+      allow create: if active() && role() == 'club_manager' && mineData(request.resource.data) && request.resource.data.status == 'Requested';
+      allow update: if active() && ((role() in ['president', 'vice_president', 'sg', 'admin', 'secretary', 'technical_director', 'competition_manager'])
+                    || (role() == 'club_manager' && mineData(resource.data) && mineData(request.resource.data) && request.resource.data.status == 'Requested'));
+      allow delete: if isExec() || (role() == 'club_manager' && mineData(resource.data) && resource.data.status != 'Approved');
+    }
+
+    // Records that carry a club id: the club writes only its own, the federation writes all.
+    match /{col}/{id} {
+      allow read: if col in ['athletes', 'coaches', 'schedule', 'equipment', 'attendance', 'announcements', 'events', 'certificates', 'club_papers', 'meetings', 'incidents', 'transfers'] && active();
+      allow create: if col in ['athletes', 'coaches', 'schedule', 'equipment', 'attendance', 'announcements', 'events', 'certificates', 'club_papers', 'meetings', 'incidents', 'transfers']
+                    && (fedSide() || (isClub() && mineData(request.resource.data)));
+      allow update: if col in ['athletes', 'coaches', 'schedule', 'equipment', 'attendance', 'announcements', 'events', 'certificates', 'club_papers', 'meetings', 'incidents', 'transfers']
+                    && (fedSide() || (isClub() && mineData(resource.data) && mineData(request.resource.data)));
+      allow delete: if col in ['athletes', 'coaches', 'schedule', 'equipment', 'attendance', 'announcements', 'events', 'certificates', 'club_papers', 'meetings', 'incidents', 'transfers']
+                    && (isStaff() || (isClub() && mineData(resource.data)));
+    }
+    // Records about one athlete: the club writes only about its own athletes.
+    match /{col}/{id} {
+      allow read: if col in ['entries', 'results', 'gradings'] && active();
+      allow create: if col in ['entries', 'results', 'gradings'] && (fedSide() || (col == 'entries' && hostHead(request.resource.data.get('competitionId', ''))) || (isClub() && (mineData(request.resource.data) || athleteMine(request.resource.data))));
+      allow update: if col in ['entries', 'results', 'gradings'] && (fedSide() || (col == 'entries' && hostHead(resource.data.get('competitionId', ''))) || (isClub() && (mineData(resource.data) || athleteMine(resource.data)) && (mineData(request.resource.data) || athleteMine(request.resource.data))));
+      allow delete: if col in ['entries', 'results', 'gradings'] && (isStaff() || (col == 'entries' && hostHead(resource.data.get('competitionId', ''))) || (isClub() && (mineData(resource.data) || athleteMine(resource.data))));
+    }
+    // Federation records: competitions are made by the office; techniques and reports are shared work of every official.
+    match /{col}/{id} {
+      allow read: if col in ['competitions', 'techniques', 'reports', 'report_media'] && active();
+      allow create, update: if col == 'competitions' && fedSide();
+      allow create, update: if col in ['techniques', 'reports', 'report_media'] && isOfficial();
+      allow delete: if col == 'competitions' && isExec();
+      allow delete: if col in ['techniques', 'reports', 'report_media'] && (isStaff() || isClub());
+    }
+    // health and discipline records are for officials only; a club writes only about its own athletes; only the office deletes
+    match /{col}/{id} {
+      allow read: if col in ['health', 'discipline'] && isOfficial();
+      allow create: if col in ['health', 'discipline'] && (fedSide() || (isClub() && (mineData(request.resource.data) || athleteMine(request.resource.data))));
+      allow update: if col in ['health', 'discipline'] && (fedSide() || (isClub() && (mineData(resource.data) || athleteMine(resource.data)) && (mineData(request.resource.data) || athleteMine(request.resource.data))));
+      allow delete: if col in ['health', 'discipline'] && isStaff();
+    }
+  }
+}
